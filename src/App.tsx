@@ -7,8 +7,7 @@ import {
   shaderMaterial,
   Float,
   Stars,
-  Sparkles,
-  useTexture
+  Sparkles
 } from '@react-three/drei';
 import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
 import * as THREE from 'three';
@@ -18,6 +17,8 @@ import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tas
 
 // Ảnh: bỏ file .jpg/.jpeg/.png/.webp vào src/photos rồi push lên GitHub
 const photoModules = import.meta.glob('./photos/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+const videoModules = import.meta.glob('./videos/*.{mp4,webm,MP4,WEBM}', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+const videoPaths = Object.keys(videoModules).map((k) => videoModules[k]);
 const bodyPhotoPaths = Object.keys(photoModules)
   .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
   .map((k) => photoModules[k]);
@@ -123,7 +124,9 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 
 // --- Component: Photo Ornaments (Double-Sided Polaroid) ---
 const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const textures = useTexture(CONFIG.photos.body);
+  const imageTextures = useMemo(() => CONFIG.photos.body.map((url) => { const t = new THREE.TextureLoader().load(url); t.colorSpace = THREE.SRGBColorSpace; return t; }), []);
+  const videoTextures = useMemo(() => videoPaths.map((url) => { const v = document.createElement('video'); v.src = url; v.loop = true; v.muted = true; v.playsInline = true; v.crossOrigin = 'anonymous'; v.play().catch(() => {}); const t = new THREE.VideoTexture(v); t.colorSpace = THREE.SRGBColorSpace; return t; }), []);
+  const textures = useMemo(() => [...imageTextures, ...videoTextures], [imageTextures, videoTextures]);
   const count = CONFIG.counts.ornaments;
   const groupRef = useRef<THREE.Group>(null);
 
@@ -404,7 +407,7 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       <group position={[0, -6, 0]}>
         <Foliage state={sceneState} />
         <Suspense fallback={null}>
-           {CONFIG.photos.body.length > 0 && <PhotoOrnaments state={sceneState} />}
+           {(CONFIG.photos.body.length + videoPaths.length) > 0 && <PhotoOrnaments state={sceneState} />}
            <ChristmasElements state={sceneState} />
            <FairyLights state={sceneState} />
            <TopStar state={sceneState} />
@@ -528,7 +531,7 @@ export default function GrandTreeApp() {
         <div style={{ marginBottom: '15px' }}>
           <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Kỷ niệm</p>
           <p style={{ fontSize: '24px', color: '#FFD700', fontWeight: 'bold', margin: 0 }}>
-            {(CONFIG.photos.body.length > 0 ? CONFIG.counts.ornaments : 0).toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>TẤM ẢNH</span>
+            {((CONFIG.photos.body.length + videoPaths.length) > 0 ? CONFIG.counts.ornaments : 0).toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>TẤM ẢNH</span>
           </p>
         </div>
         <div>
