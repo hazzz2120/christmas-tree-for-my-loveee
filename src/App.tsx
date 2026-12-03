@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, useEffect, Suspense } from 'react';
+import { useState, useMemo, useRef, useEffect, useCallback, Suspense } from 'react';
 import { Canvas, useFrame, extend } from '@react-three/fiber';
 import {
   OrbitControls,
@@ -15,13 +15,21 @@ import { MathUtils } from 'three';
 import * as random from 'maath/random';
 import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
 
-// Ảnh: bỏ file .jpg/.jpeg/.png/.webp vào src/photos rồi push lên GitHub
+// Ảnh & Video: bỏ file vào src/photos và src/videos rồi push lên GitHub
 const photoModules = import.meta.glob('./photos/*.{jpg,jpeg,png,webp,JPG,JPEG,PNG,WEBP}', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 const videoModules = import.meta.glob('./videos/*.{mp4,webm,MP4,WEBM}', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
-const videoPaths = Object.keys(videoModules).map((k) => videoModules[k]);
+const videoPaths = Object.keys(videoModules)
+  .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+  .map((k) => videoModules[k]);
 const bodyPhotoPaths = Object.keys(photoModules)
   .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
   .map((k) => photoModules[k]);
+
+type MediaItem = { url: string; type: 'image' | 'video' };
+const MEDIA_ITEMS: MediaItem[] = [
+  ...bodyPhotoPaths.map((url) => ({ url, type: 'image' as const })),
+  ...videoPaths.map((url) => ({ url, type: 'video' as const })),
+];
 
 // --- 视觉配置 ---
 const CONFIG = {
@@ -123,8 +131,18 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 };
 
 // --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const imageTextures = useMemo(() => CONFIG.photos.body.map((url) => { const t = new THREE.TextureLoader().load(url); t.colorSpace = THREE.SRGBColorSpace; return t; }), []);
+const PhotoOrnaments = ({
+  state,
+  focusedIndex,
+  isPickedUp,
+  onSelectMedia
+}: {
+  state: 'CHAOS' | 'FORMED';
+  focusedIndex: number;
+  isPickedUp: boolean;
+  onSelectMedia: (mediaIndex: number) => void;
+}) => {
+  const imageTextures = useMemo(() => bodyPhotoPaths.map((url) => { const t = new THREE.TextureLoader().load(url); t.colorSpace = THREE.SRGBColorSpace; return t; }), []);
   const videoTextures = useMemo(() => videoPaths.map((url) => { const v = document.createElement('video'); v.src = url; v.loop = true; v.muted = true; v.playsInline = true; v.crossOrigin = 'anonymous'; v.play().catch(() => {}); const t = new THREE.VideoTexture(v); t.colorSpace = THREE.SRGBColorSpace; return t; }), []);
   const textures = useMemo(() => [...imageTextures, ...videoTextures], [imageTextures, videoTextures]);
   const count = CONFIG.counts.ornaments;
@@ -132,6 +150,10 @@ const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 
   const borderGeometry = useMemo(() => new THREE.PlaneGeometry(1.2, 1.5), []);
   const photoGeometry = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
+  const scratchDir = useMemo(() => new THREE.Vector3(), []);
+  const scratchTarget = useMemo(() => new THREE.Vector3(), []);
+  const scratchScale = useMemo(() => new THREE.Vector3(), []);
+  const scratchLook = useMemo(() => new THREE.Vector3(), []);
 
   const data = useMemo(() => {
     return new Array(count).fill(0).map((_, i) => {
@@ -174,14 +196,29 @@ const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 
     groupRef.current.children.forEach((group, i) => {
       const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
+      const isSpotlight = !isFormed && !isPickedUp && MEDIA_ITEMS.length > 0 && i === focusedIndex;
 
+      if (isSpotlight) {
+        stateObj.camera.getWorldDirection(scratchDir);
+        scratchTarget.copy(stateObj.camera.position).addScaledVector(scratchDir, 20);
+        groupRef.current!.worldToLocal(scratchTarget);
+        objData.currentPos.lerp(scratchTarget, Math.min(1, delta * 6));
+        group.position.copy(objData.currentPos);
+        scratchScale.set(4.2, 4.2, 4.2);
+        group.scale.lerp(scratchScale, Math.min(1, delta * 6));
+        group.lookAt(stateObj.camera.position);
+        return;
+      }
+
+      const target = isFormed ? objData.targetPos : objData.chaosPos;
       objData.currentPos.lerp(target, delta * (isFormed ? 0.8 * objData.weight : 0.5));
       group.position.copy(objData.currentPos);
+      scratchScale.set(objData.scale, objData.scale, objData.scale);
+      group.scale.lerp(scratchScale, Math.min(1, delta * 5));
 
       if (isFormed) {
-         const targetLookPos = new THREE.Vector3(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
-         group.lookAt(targetLookPos);
+         scratchLook.set(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
+         group.lookAt(scratchLook);
 
          const wobbleX = Math.sin(time * objData.wobbleSpeed + objData.wobbleOffset) * 0.05;
          const wobbleZ = Math.cos(time * objData.wobbleSpeed * 0.8 + objData.wobbleOffset) * 0.05;
@@ -199,7 +236,15 @@ const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   return (
     <group ref={groupRef}>
       {data.map((obj, i) => (
-        <group key={i} scale={[obj.scale, obj.scale, obj.scale]} rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}>
+        <group
+          key={i}
+          scale={[obj.scale, obj.scale, obj.scale]}
+          rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectMedia(obj.textureIndex);
+          }}
+        >
           {/* 正面 */}
           <group position={[0, 0, 0.015]}>
             <mesh geometry={photoGeometry}>
@@ -381,7 +426,19 @@ const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
 };
 
 // --- Main Scene Experience ---
-const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
+const Experience = ({
+  sceneState,
+  rotationSpeed,
+  focusedIndex,
+  isPickedUp,
+  onSelectMedia
+}: {
+  sceneState: 'CHAOS' | 'FORMED';
+  rotationSpeed: number;
+  focusedIndex: number;
+  isPickedUp: boolean;
+  onSelectMedia: (mediaIndex: number) => void;
+}) => {
   const controlsRef = useRef<any>(null);
   useFrame(() => {
     if (controlsRef.current) {
@@ -407,7 +464,14 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       <group position={[0, -6, 0]}>
         <Foliage state={sceneState} />
         <Suspense fallback={null}>
-           {(CONFIG.photos.body.length + videoPaths.length) > 0 && <PhotoOrnaments state={sceneState} />}
+           {MEDIA_ITEMS.length > 0 && (
+             <PhotoOrnaments
+               state={sceneState}
+               focusedIndex={focusedIndex}
+               isPickedUp={isPickedUp}
+               onSelectMedia={onSelectMedia}
+             />
+           )}
            <ChristmasElements state={sceneState} />
            <FairyLights state={sceneState} />
            <TopStar state={sceneState} />
@@ -424,19 +488,46 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
 };
 
 // --- Gesture Controller ---
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
+const GestureController = ({
+  onGesture,
+  onMove,
+  onStatus,
+  onSwipe,
+  onPinchChange,
+  debugMode
+}: {
+  onGesture: (s: 'CHAOS' | 'FORMED') => void;
+  onMove: (speed: number) => void;
+  onStatus: (msg: string) => void;
+  onSwipe: (dir: 1 | -1) => void;
+  onPinchChange: (pinching: boolean) => void;
+  debugMode: boolean;
+}) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const callbacksRef = useRef({ onGesture, onMove, onStatus, onSwipe, onPinchChange });
+  callbacksRef.current = { onGesture, onMove, onStatus, onSwipe, onPinchChange };
+  const debugModeRef = useRef(debugMode);
+  debugModeRef.current = debugMode;
+
+  const isPinchingRef = useRef(false);
+  const pinchStartRef = useRef(0);
+  const unpinchStartRef = useRef(0);
+  const swipeHistoryRef = useRef<{ x: number; t: number }[]>([]);
+  const lastSwipeTimeRef = useRef(0);
 
   useEffect(() => {
     let gestureRecognizer: GestureRecognizer;
     let requestRef: number;
+    let streamRef: MediaStream | null = null;
+    let cancelled = false;
 
     const setup = async () => {
-      onStatus("ĐANG TẢI AI...");
+      callbacksRef.current.onStatus("ĐANG TẢI AI...");
       try {
         const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
+        if (cancelled) return;
         gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
@@ -445,56 +536,144 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
           runningMode: "VIDEO",
           numHands: 1
         });
-        onStatus("ĐANG XIN QUYỀN CAMERA...");
+        if (cancelled) return;
+        callbacksRef.current.onStatus("ĐANG XIN QUYỀN CAMERA...");
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+          streamRef = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+          if (cancelled) {
+            streamRef.getTracks().forEach((t) => t.stop());
+            return;
+          }
           if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            videoRef.current.play();
-            onStatus("AI SẴN SÀNG: HÃY GIƠ TAY");
+            videoRef.current.srcObject = streamRef;
+            await videoRef.current.play().catch(() => {});
+            callbacksRef.current.onStatus("AI SẴN SÀNG: HÃY GIƠ TAY");
             predictWebcam();
           }
         } else {
-            onStatus("LỖI: CHƯA CẤP QUYỀN CAMERA");
+          callbacksRef.current.onStatus("LỖI: CHƯA CẤP QUYỀN CAMERA");
         }
       } catch (err: any) {
-        onStatus(`LỖI: ${err.message || 'KHÔNG TẢI ĐƯỢC MÔ HÌNH'}`);
+        if (!cancelled) {
+          callbacksRef.current.onStatus(`LỖI: ${err?.message || 'KHÔNG TẢI ĐƯỢC MÔ HÌNH'}`);
+        }
       }
     };
 
     const predictWebcam = () => {
+      if (cancelled) return;
       if (gestureRecognizer && videoRef.current && canvasRef.current) {
         if (videoRef.current.videoWidth > 0) {
-            const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
-            const ctx = canvasRef.current.getContext("2d");
-            if (ctx && debugMode) {
-                ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-                canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
-                if (results.landmarks) for (const landmarks of results.landmarks) {
-                        const drawingUtils = new DrawingUtils(ctx);
-                        drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
-                        drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
-                }
-            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+          const now = performance.now();
+          const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
+          const ctx = canvasRef.current.getContext("2d");
+          const isDebug = debugModeRef.current;
+          if (ctx && isDebug) {
+            canvasRef.current.width = videoRef.current.videoWidth;
+            canvasRef.current.height = videoRef.current.videoHeight;
+            ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+            if (results.landmarks) {
+              for (const landmarks of results.landmarks) {
+                const drawingUtils = new DrawingUtils(ctx);
+                drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
+                drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
+              }
+            }
+          } else if (ctx && !isDebug) {
+            ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+          }
 
-            if (results.gestures.length > 0) {
-              const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
-              if (score > 0.4) {
-                 if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
+          if (results.landmarks.length > 0) {
+            const lm = results.landmarks[0];
+            const topGesture = results.gestures[0]?.[0];
+            const name = topGesture?.categoryName ?? '';
+            const score = topGesture?.score ?? 0;
+
+            // 1. Pinch detection (🤏): thumb tip (4) & index tip (8)
+            const pinchDist = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
+            const handScale = Math.max(0.05, Math.hypot(lm[0].x - lm[9].x, lm[0].y - lm[9].y));
+            const pinchRatio = pinchDist / handScale;
+            const rawPinch = pinchRatio < 0.28 && !(name === "Closed_Fist" && score > 0.5);
+
+            if (!isPinchingRef.current) {
+              if (rawPinch) {
+                if (pinchStartRef.current === 0) pinchStartRef.current = now;
+                if (now - pinchStartRef.current >= 120) {
+                  isPinchingRef.current = true;
+                  unpinchStartRef.current = 0;
+                  callbacksRef.current.onPinchChange(true);
+                  callbacksRef.current.onStatus("🤏 ĐANG NHẶT ẢNH...");
+                }
+              } else {
+                pinchStartRef.current = 0;
               }
-              if (results.landmarks.length > 0) {
-                const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                onMove(Math.abs(speed) > 0.01 ? speed : 0);
+            } else {
+              const releaseSignal =
+                pinchRatio > 0.42 ||
+                (name === "Open_Palm" && score > 0.55) ||
+                (name === "Closed_Fist" && score > 0.55);
+              if (releaseSignal) {
+                if (unpinchStartRef.current === 0) unpinchStartRef.current = now;
+                if (now - unpinchStartRef.current >= 350) {
+                  isPinchingRef.current = false;
+                  pinchStartRef.current = 0;
+                  callbacksRef.current.onPinchChange(false);
+                  callbacksRef.current.onStatus("AI SẴN SÀNG: HÃY GIƠ TAY");
+                }
+              } else {
+                unpinchStartRef.current = 0;
               }
-            } else { onMove(0); if (debugMode) onStatus("AI SẴN SÀNG: CHƯA THẤY TAY"); }
+            }
+
+            // 2. Swipe detection (👋 lướt tay trái/phải)
+            swipeHistoryRef.current.push({ x: lm[9].x, t: now });
+            swipeHistoryRef.current = swipeHistoryRef.current.filter((p) => now - p.t <= 280);
+            if (!isPinchingRef.current && now - lastSwipeTimeRef.current > 650 && swipeHistoryRef.current.length >= 3) {
+              const dx = lm[9].x - swipeHistoryRef.current[0].x;
+              if (dx < -0.18) {
+                callbacksRef.current.onSwipe(1);
+                callbacksRef.current.onStatus("👋 LƯỚT PHẢI: ẢNH TIẾP THEO");
+                swipeHistoryRef.current = [];
+                lastSwipeTimeRef.current = now;
+              } else if (dx > 0.18) {
+                callbacksRef.current.onSwipe(-1);
+                callbacksRef.current.onStatus("👋 LƯỚT TRÁI: ẢNH TRƯỚC");
+                swipeHistoryRef.current = [];
+                lastSwipeTimeRef.current = now;
+              }
+            }
+
+            // 3. Open_Palm / Closed_Fist
+            if (!isPinchingRef.current && score > 0.45) {
+              if (name === "Open_Palm") callbacksRef.current.onGesture("CHAOS");
+              if (name === "Closed_Fist") callbacksRef.current.onGesture("FORMED");
+              if (isDebug) callbacksRef.current.onStatus(`PHÁT HIỆN: ${name}`);
+            }
+
+            // 4. Gentle azimuth rotation
+            if (!isPinchingRef.current) {
+              const speed = (0.5 - lm[0].x) * 0.12;
+              callbacksRef.current.onMove(Math.abs(speed) > 0.01 ? speed : 0);
+            } else {
+              callbacksRef.current.onMove(0);
+            }
+          } else {
+            callbacksRef.current.onMove(0);
+            swipeHistoryRef.current = [];
+            if (isDebug) callbacksRef.current.onStatus("AI SẴN SÀNG: CHƯA THẤY TAY");
+          }
         }
         requestRef = requestAnimationFrame(predictWebcam);
       }
     };
+
     setup();
-    return () => cancelAnimationFrame(requestRef);
-  }, [onGesture, onMove, onStatus, debugMode]);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(requestRef);
+      if (streamRef) streamRef.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   return (
     <>
@@ -510,6 +689,11 @@ export default function GrandTreeApp() {
   const [rotationSpeed, setRotationSpeed] = useState(0);
   const [aiStatus, setAiStatus] = useState("ĐANG KHỞI ĐỘNG...");
   const [debugMode, setDebugMode] = useState(false);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+  const [pickedUpIndex, setPickedUpIndex] = useState<number | null>(null);
+  const [showGuide, setShowGuide] = useState(true);
+  const pickedByPinchRef = useRef(false);
+
   const [isMobile, setIsMobile] = useState(window.innerWidth < 640);
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth < 640);
@@ -517,21 +701,65 @@ export default function GrandTreeApp() {
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  const handleSwipe = useCallback((dir: 1 | -1) => {
+    if (MEDIA_ITEMS.length === 0) return;
+    if (sceneState !== 'CHAOS' && pickedUpIndex === null) return;
+    setFocusedIndex((prev) => {
+      const next = (prev + dir + MEDIA_ITEMS.length) % MEDIA_ITEMS.length;
+      if (pickedUpIndex !== null) setPickedUpIndex(next);
+      return next;
+    });
+  }, [sceneState, pickedUpIndex]);
+
+  const handlePinchChange = useCallback((pinching: boolean) => {
+    if (showGuide || MEDIA_ITEMS.length === 0) return;
+    if (pinching) {
+      pickedByPinchRef.current = true;
+      setPickedUpIndex(focusedIndex);
+    } else if (pickedByPinchRef.current) {
+      pickedByPinchRef.current = false;
+      setPickedUpIndex(null);
+    }
+  }, [showGuide, focusedIndex]);
+
+  const handleSelectMedia = useCallback((idx: number) => {
+    if (MEDIA_ITEMS.length === 0) return;
+    const safeIdx = ((idx % MEDIA_ITEMS.length) + MEDIA_ITEMS.length) % MEDIA_ITEMS.length;
+    setFocusedIndex(safeIdx);
+    pickedByPinchRef.current = false;
+    setPickedUpIndex(safeIdx);
+  }, []);
+
+  const currentPickedItem = pickedUpIndex !== null ? MEDIA_ITEMS[pickedUpIndex] : null;
+
   return (
     <div style={{ width: '100vw', height: '100dvh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} />
+          <Experience
+            sceneState={sceneState}
+            rotationSpeed={pickedUpIndex !== null ? 0 : rotationSpeed}
+            focusedIndex={focusedIndex}
+            isPickedUp={pickedUpIndex !== null}
+            onSelectMedia={handleSelectMedia}
+          />
         </Canvas>
       </div>
-      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
+      <GestureController
+        onGesture={setSceneState}
+        onMove={setRotationSpeed}
+        onStatus={setAiStatus}
+        onSwipe={handleSwipe}
+        onPinchChange={handlePinchChange}
+        debugMode={debugMode}
+      />
 
       {/* UI - Stats */}
       <div style={{ position: 'absolute', ...(isMobile ? { top: '60px', left: '16px' } : { bottom: '30px', left: '40px' }), color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
         <div style={{ marginBottom: '15px' }}>
           <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Kỷ niệm</p>
           <p style={{ fontSize: '24px', color: '#FFD700', fontWeight: 'bold', margin: 0 }}>
-            {((CONFIG.photos.body.length + videoPaths.length) > 0 ? CONFIG.counts.ornaments : 0).toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>TẤM ẢNH</span>
+            {(MEDIA_ITEMS.length > 0 ? CONFIG.counts.ornaments : 0).toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>TẤM ẢNH</span>
           </p>
         </div>
         <div>
@@ -542,20 +770,240 @@ export default function GrandTreeApp() {
         </div>
       </div>
 
+      {/* UI - Photo Browse Bar (CHAOS mode) */}
+      {sceneState === 'CHAOS' && MEDIA_ITEMS.length > 0 && pickedUpIndex === null && !showGuide && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: isMobile ? '82px' : '90px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 15,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            backgroundColor: 'rgba(0, 0, 0, 0.68)',
+            border: '1px solid rgba(255, 215, 0, 0.55)',
+            borderRadius: '999px',
+            padding: '6px 12px',
+            backdropFilter: 'blur(6px)',
+            color: '#FFD700',
+            fontFamily: 'sans-serif',
+            fontSize: '12px',
+            whiteSpace: 'nowrap'
+          }}
+        >
+          <button
+            onClick={() => handleSwipe(-1)}
+            style={{ background: 'none', border: 'none', color: '#FFD700', fontSize: '14px', cursor: 'pointer', padding: '4px 8px' }}
+            aria-label="Ảnh trước"
+          >
+            ◀
+          </button>
+          <button
+            onClick={() => handleSelectMedia(focusedIndex)}
+            style={{ background: 'none', border: 'none', color: '#FFD700', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', padding: '4px 6px' }}
+          >
+            Ảnh {focusedIndex + 1} / {MEDIA_ITEMS.length} · 🤏 Nhặt xem
+          </button>
+          <button
+            onClick={() => handleSwipe(1)}
+            style={{ background: 'none', border: 'none', color: '#FFD700', fontSize: '14px', cursor: 'pointer', padding: '4px 8px' }}
+            aria-label="Ảnh tiếp theo"
+          >
+            ▶
+          </button>
+        </div>
+      )}
+
       {/* UI - Buttons */}
       <div style={{ position: 'absolute', ...(isMobile ? { bottom: '20px', left: '16px', right: '16px', justifyContent: 'center', flexWrap: 'wrap' as const } : { bottom: '30px', right: '40px' }), zIndex: 10, display: 'flex', gap: '10px' }}>
+        <button onClick={() => setShowGuide(true)} style={{ padding: '12px 14px', backgroundColor: 'rgba(0,0,0,0.5)', border: '1px solid rgba(255, 215, 0, 0.6)', color: '#FFD700', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
+          {isMobile ? '❓' : '❓ Hướng dẫn'}
+        </button>
         <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#FFD700' : 'rgba(0,0,0,0.5)', border: '1px solid #FFD700', color: debugMode ? '#000' : '#FFD700', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {debugMode ? 'ẨN GỠ LỖI' : '🛠 GỠ LỖI'}
+          {debugMode ? 'ẨN GỠ LỖI' : '🛠 GỠ LỖI'}
         </button>
         <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: isMobile ? '12px 18px' : '12px 30px', backgroundColor: 'rgba(0,0,0,0.5)', border: '1px solid rgba(255, 215, 0, 0.5)', color: '#FFD700', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: isMobile ? '1px' : '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {sceneState === 'CHAOS' ? 'Ghép cây thông' : 'Tản ra'}
+          {sceneState === 'CHAOS' ? 'Ghép cây thông' : 'Tản ra'}
         </button>
       </div>
 
       {/* UI - AI Status */}
-      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('LỖI') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
+      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('LỖI') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px', whiteSpace: 'nowrap' }}>
         {aiStatus}
       </div>
+
+      {/* UI - Enlarged Polaroid Viewer Overlay */}
+      {currentPickedItem && pickedUpIndex !== null && (
+        <div
+          onClick={() => {
+            pickedByPinchRef.current = false;
+            setPickedUpIndex(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 50,
+            backgroundColor: 'rgba(0, 0, 0, 0.82)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: '#FFFAF0',
+              padding: '14px 14px 18px 14px',
+              borderRadius: '6px',
+              boxShadow: '0 20px 60px rgba(255, 215, 0, 0.25)',
+              maxWidth: '90vw',
+              maxHeight: '85dvh',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '12px'
+            }}
+          >
+            {currentPickedItem.type === 'image' ? (
+              <img
+                src={currentPickedItem.url}
+                alt={`Kỷ niệm ${pickedUpIndex + 1}`}
+                style={{ maxWidth: '100%', maxHeight: '62dvh', objectFit: 'contain', display: 'block', borderRadius: '2px' }}
+              />
+            ) : (
+              <video
+                key={currentPickedItem.url}
+                src={currentPickedItem.url}
+                autoPlay
+                loop
+                muted
+                playsInline
+                controls
+                style={{ maxWidth: '100%', maxHeight: '62dvh', display: 'block', borderRadius: '2px' }}
+              />
+            )}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: '10px', fontFamily: 'sans-serif', color: '#333' }}>
+              <button
+                onClick={() => handleSwipe(-1)}
+                style={{ padding: '6px 12px', border: '1px solid #ccc', borderRadius: '4px', background: '#fff', color: '#333', cursor: 'pointer', fontWeight: 'bold' }}
+              >
+                ◀
+              </button>
+              <span style={{ fontSize: '13px', fontWeight: 'bold' }}>
+                Kỷ niệm {pickedUpIndex + 1} / {MEDIA_ITEMS.length}
+              </span>
+              <button
+                onClick={() => handleSwipe(1)}
+                style={{ padding: '6px 12px', border: '1px solid #ccc', borderRadius: '4px', background: '#fff', color: '#333', cursor: 'pointer', fontWeight: 'bold' }}
+              >
+                ▶
+              </button>
+              <button
+                onClick={() => {
+                  pickedByPinchRef.current = false;
+                  setPickedUpIndex(null);
+                }}
+                style={{ padding: '6px 12px', border: 'none', borderRadius: '4px', background: '#111', color: '#FFD700', cursor: 'pointer', fontWeight: 'bold', fontSize: '12px' }}
+              >
+                ✕ Đóng
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* UI - Welcome Control Guide Modal */}
+      {showGuide && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 100,
+            backgroundColor: 'rgba(0, 0, 0, 0.78)',
+            backdropFilter: 'blur(8px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            style={{
+              maxWidth: '440px',
+              width: '90vw',
+              maxHeight: '85dvh',
+              overflowY: 'auto',
+              backgroundColor: 'rgba(5, 22, 12, 0.96)',
+              border: '1px solid #FFD700',
+              borderRadius: '14px',
+              padding: '24px',
+              color: '#F5F5F5',
+              fontFamily: 'sans-serif',
+              boxShadow: '0 20px 50px rgba(0, 0, 0, 0.7)'
+            }}
+          >
+            <h2 style={{ margin: '0 0 8px 0', color: '#FFD700', fontSize: '20px', textAlign: 'center' }}>
+              🎄 Hướng dẫn điều khiển Cây thông
+            </h2>
+            <p style={{ margin: '0 0 18px 0', fontSize: '13px', color: '#C8E6C9', textAlign: 'center', lineHeight: 1.5 }}>
+              Dùng cử chỉ tay trước camera hoặc chạm trực tiếp trên màn hình:
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', fontSize: '13px', lineHeight: 1.45 }}>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+                <span style={{ fontSize: '20px' }}>✊</span>
+                <div>
+                  <strong style={{ color: '#FFD700' }}>Nắm tay</strong> — Ghép thành cây thông Giáng sinh
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+                <span style={{ fontSize: '20px' }}>🖐</span>
+                <div>
+                  <strong style={{ color: '#FFD700' }}>Mở bàn tay</strong> — Bung cây thông để ngắm các kỷ niệm
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+                <span style={{ fontSize: '20px' }}>👋</span>
+                <div>
+                  <strong style={{ color: '#FFD700' }}>Lướt tay trái / phải</strong> — Chuyển sang ảnh, video khác (khi đang mở bàn tay)
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+                <span style={{ fontSize: '20px' }}>🤏</span>
+                <div>
+                  <strong style={{ color: '#FFD700' }}>Nhúm 2 ngón tay</strong> — Nhặt ảnh đang chọn lên xem to (mở tay để đặt xuống)
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '10px', alignItems: 'flex-start' }}>
+                <span style={{ fontSize: '20px' }}>👆</span>
+                <div>
+                  <strong style={{ color: '#FFD700' }}>Chạm & kéo màn hình</strong> — Xoay cây thông, phóng to/thu nhỏ, chạm trực tiếp vào ảnh để xem
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={() => setShowGuide(false)}
+              style={{
+                marginTop: '22px',
+                width: '100%',
+                padding: '12px 20px',
+                backgroundColor: '#FFD700',
+                color: '#05160C',
+                border: 'none',
+                borderRadius: '8px',
+                fontWeight: 'bold',
+                fontSize: '15px',
+                cursor: 'pointer'
+              }}
+            >
+              Bắt đầu khám phá 🎄
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
